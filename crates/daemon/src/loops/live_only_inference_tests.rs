@@ -125,6 +125,8 @@ impl MailSyncProvider for BackfillThenLive {
             has_more: next == b"page:1",
             threads_changed: Vec::new(),
             remaining_estimate: None,
+            provider_refs: vec![],
+            bins: None,
         })
     }
 

@@ -4732,6 +4732,8 @@ mod mutation_dedup_invariant_tests {
                 has_more: false,
                 threads_changed: Vec::new(),
                 remaining_estimate: None,
+                provider_refs: vec![],
+                bins: None,
             })
         }
 
@@ -4949,6 +4951,8 @@ mod safety_context_wiring_tests {
                 has_more: false,
                 threads_changed: Vec::new(),
                 remaining_estimate: None,
+                provider_refs: vec![],
+                bins: None,
             })
         }
 
@@ -5263,6 +5267,8 @@ mod sent_append_tests {
                 has_more: false,
                 threads_changed: Vec::new(),
                 remaining_estimate: None,
+                provider_refs: vec![],
+                bins: None,
             })
         }
 

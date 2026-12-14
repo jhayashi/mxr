@@ -574,11 +574,41 @@ impl SyncEngine {
                 });
             }
 
+            if !batch.provider_refs.is_empty() && !upserts.is_empty() {
+                let upserting: HashSet<&str> = upserts
+                    .iter()
+                    .map(|upsert| upsert.envelope.provider_id.as_str())
+                    .collect();
+                let returning: Vec<ProviderRef> = batch
+                    .provider_refs
+                    .iter()
+                    .filter(|r| upserting.contains(r.provider_id.as_str()))
+                    .cloned()
+                    .collect();
+                let rekeyed = self
+                    .store
+                    .rekey_by_provider_ref(account_id, &returning)
+                    .await
+                    .map_err(|e| MxrError::Store(e.to_string()))?;
+                if !rekeyed.is_empty() {
+                    tracing::info!(
+                        account = %account_id,
+                        count = rekeyed.len(),
+                        "sync: mail back in All Mail took over its stored rows"
+                    );
+                }
+            }
             let vacated_threads = self
                 .store
                 .apply_sync_upserts(&mut upserts)
                 .await
                 .map_err(|e| MxrError::Store(e.to_string()))?;
+            if !batch.provider_refs.is_empty() {
+                self.store
+                    .set_provider_refs(account_id, &batch.provider_refs)
+                    .await
+                    .map_err(|e| MxrError::Store(e.to_string()))?;
+            }
             touched_threads.extend(
                 upserts
                     .iter()
@@ -651,6 +681,26 @@ impl SyncEngine {
                     envelope: upsert.envelope,
                     body: Some(upsert.body),
                 });
+            }
+
+            if let Some(bins) = batch.bins.take() {
+                let label_ids = self.label_ids_by_provider_id(account_id).await?;
+                let placement = self
+                    .store
+                    .place_in_bins(account_id, &bins, &label_ids)
+                    .await
+                    .map_err(|e| MxrError::Store(e.to_string()))?;
+                tracing::info!(
+                    account = %account_id,
+                    left = bins.left.len(),
+                    in_trash = bins.trash.entries.len(),
+                    in_spam = bins.spam.entries.len(),
+                    placed = placement.changed.len(),
+                    gone = placement.gone.len(),
+                    "sync: placed mail that left All Mail by Trash and Spam"
+                );
+                extra_reindex_ids.extend(placement.changed);
+                batch.deleted_provider_ids.extend(placement.gone);
             }
 
             if !batch.deleted_provider_ids.is_empty() {

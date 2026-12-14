@@ -409,6 +409,8 @@ impl GmailProvider {
             has_more,
             threads_changed: vec![],
             remaining_estimate: None,
+            provider_refs: vec![],
+            bins: None,
         })
     }
 
@@ -439,6 +441,8 @@ impl GmailProvider {
                 has_more: false,
                 threads_changed: vec![],
                 remaining_estimate: None,
+                provider_refs: vec![],
+                bins: None,
             });
         }
 
@@ -471,6 +475,8 @@ impl GmailProvider {
             // `resultSizeEstimate`, which Gmail itself documents as
             // approximate and which swings by thousands between pages.
             remaining_estimate: None,
+            provider_refs: vec![],
+            bins: None,
         })
     }
 
@@ -575,6 +581,8 @@ impl GmailProvider {
             has_more: false,
             threads_changed: vec![],
             remaining_estimate: None,
+            provider_refs: vec![],
+            bins: None,
         })
     }
 

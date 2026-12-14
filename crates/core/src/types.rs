@@ -2504,6 +2504,65 @@ pub struct SyncBatch {
     /// number the provider actually knows.
     #[serde(default)]
     pub remaining_estimate: Option<u32>,
+    /// The provider's own id for messages, where it has one that a move
+    /// keeps (Gmail's `X-GM-MSGID` over IMAP): for mail in this batch, and
+    /// for stored mail fetched before mxr kept it. Sync stores it on the
+    /// row, and a message that comes back under a new provider id takes
+    /// over the row with the same ref instead of adding a second one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_refs: Vec<ProviderRef>,
+    /// Trash and Spam, each listed in full, and the mail that left the
+    /// provider's all-mail listing, for a provider whose all-mail listing
+    /// leaves them out (Gmail over IMAP). `None` when the provider did not
+    /// list both in full this batch: sync then moves and deletes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bins: Option<BinListing>,
+}
+
+/// A provider id and the provider's own, move-invariant id for the message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ProviderRef {
+    pub provider_id: String,
+    pub provider_ref: String,
+}
+
+/// Where mail that left the all-mail listing went. Sync keeps a stored
+/// message that is in Trash or Spam, under that folder's label and flag,
+/// and deletes one only when it is in neither and has not come back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BinListing {
+    /// Provider ids of stored mail that left the all-mail listing.
+    pub left: Vec<String>,
+    pub trash: BinFolder,
+    pub spam: BinFolder,
+    /// Refs of mail in the all-mail listing that this batch did not fetch
+    /// yet, such as mail restored while it was listing the bins. A row
+    /// with one of these refs has not gone, whatever the bins say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<String>,
+}
+
+/// One bin, listed in full.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BinFolder {
+    /// The folder's name: provider ids in it start with `<folder>:`.
+    pub folder: String,
+    /// The folder's system label (`TRASH` or `SPAM`).
+    pub label: String,
+    pub entries: Vec<BinEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BinEntry {
+    pub provider_id: String,
+    pub provider_ref: String,
+    /// The message's labels, as `Envelope::label_provider_ids`, the bin's
+    /// own label among them.
+    pub label_provider_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -114,6 +114,8 @@ impl ImapProvider {
             has_more,
             threads_changed: vec![],
             remaining_estimate: None,
+            provider_refs: vec![],
+            bins: None,
         })
     }
 
