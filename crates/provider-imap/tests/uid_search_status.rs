@@ -8,52 +8,51 @@
 //! NO or the connection ends, and a caller diffing against that answer would
 //! take mail that is still there for removed.
 
-use async_std::io::{ReadExt, WriteExt};
-use async_std::net::TcpListener;
 use mxr_provider_imap::config::ImapConfig;
 use mxr_provider_imap::session::{ImapSession, ImapSessionFactory, RealImapSessionFactory};
+use std::io::{BufRead, Write};
 
 /// Answers each command line with a tagged OK, except `UID SEARCH`: that gets
 /// `* SEARCH 3 1 2 1`, then the tagged `ending`, or with `None` nothing more
-/// and a closed connection. The client can send a line in more than one
-/// write, so it answers whole lines only.
-async fn spawn_bridge(ending: Option<&'static str>) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+/// and a closed connection. Reads whole lines, as the client can send one in
+/// more than one write.
+fn spawn_bridge(ending: Option<&'static str>) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    async_std::task::spawn(async move {
-        let Ok((mut tcp, _)) = listener.accept().await else {
+    std::thread::spawn(move || {
+        let Ok((mut tcp, _)) = listener.accept() else {
             return;
         };
-        let _ = tcp.write_all(b"* OK bridge ready\r\n").await;
-        let mut pending = String::new();
-        let mut buf = [0u8; 512];
-        while let Ok(n) = tcp.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
-            pending.push_str(&String::from_utf8_lossy(&buf[..n]));
-            while let Some(end) = pending.find("\r\n") {
-                let request: String = pending.drain(..end + 2).collect();
-                let tag = request.split_whitespace().next().unwrap_or("a").to_string();
-                if !request.contains("UID SEARCH") {
-                    let _ = tcp.write_all(format!("{tag} OK done\r\n").as_bytes()).await;
-                    continue;
-                }
-                let _ = tcp.write_all(b"* SEARCH 3 1 2 1\r\n").await;
-                let Some(status) = ending else {
+        let mut lines = std::io::BufReader::new(tcp.try_clone().unwrap());
+        if tcp.write_all(b"* OK bridge ready\r\n").is_err() {
+            return;
+        }
+        let mut line = String::new();
+        while matches!(lines.read_line(&mut line), Ok(n) if n > 0) {
+            let tag = line.split_whitespace().next().unwrap_or("a").to_string();
+            if !line.contains("UID SEARCH") {
+                if tcp
+                    .write_all(format!("{tag} OK done\r\n").as_bytes())
+                    .is_err()
+                {
                     return;
-                };
-                let _ = tcp
-                    .write_all(format!("{tag} {status}\r\n").as_bytes())
-                    .await;
+                }
+                line.clear();
+                continue;
             }
+            let _ = tcp.write_all(b"* SEARCH 3 1 2 1\r\n");
+            let Some(status) = ending else {
+                return;
+            };
+            let _ = tcp.write_all(format!("{tag} {status}\r\n").as_bytes());
+            line.clear();
         }
     });
     port
 }
 
 async fn session_against(ending: Option<&'static str>) -> Box<dyn ImapSession> {
-    let port = spawn_bridge(ending).await;
+    let port = spawn_bridge(ending);
     let config = ImapConfig::new(
         "127.0.0.1".into(),
         port,
