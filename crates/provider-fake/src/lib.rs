@@ -549,6 +549,8 @@ impl MailSyncProvider for FakeProvider {
                         has_more: false,
                         threads_changed: vec![],
                         remaining_estimate: Some(0),
+                        provider_refs: vec![],
+                        bins: None,
                     })
                 }
             }
@@ -573,6 +575,8 @@ impl MailSyncProvider for FakeProvider {
             has_more,
             threads_changed: vec![],
             remaining_estimate: Some(remaining_estimate),
+            provider_refs: vec![],
+            bins: None,
         })
     }
 

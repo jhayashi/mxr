@@ -1291,6 +1291,8 @@ pub mod mock {
 
     pub(crate) struct MockSessionState {
         select_responses: VecDeque<MailboxInfo>,
+        /// SELECT's answer for one mailbox, ahead of `select_responses`.
+        select_by_mailbox: HashMap<String, MailboxInfo>,
         pub(crate) fetch_queues_by_mailbox: HashMap<String, VecDeque<Result<Vec<FetchedMessage>>>>,
         /// Per-mailbox UID set returned by `UID SEARCH ALL`. None means an empty
         /// set; tests opt in by inserting via `MockImapSessionFactory`.
@@ -1376,10 +1378,11 @@ pub mod mock {
                 .unwrap()
                 .commands
                 .push(format!("SELECT {mailbox}"));
-            Ok(self
-                .state
-                .lock()
-                .unwrap()
+            let mut state = self.state.lock().unwrap();
+            if let Some(info) = state.select_by_mailbox.get(mailbox) {
+                return Ok(info.clone());
+            }
+            Ok(state
                 .select_responses
                 .pop_front()
                 .unwrap_or_else(|| self.mailbox_info.clone()))
@@ -1603,6 +1606,7 @@ pub mod mock {
                 log: Arc::new(Mutex::new(CommandLog::default())),
                 state: Arc::new(Mutex::new(MockSessionState {
                     select_responses: VecDeque::new(),
+                    select_by_mailbox: HashMap::new(),
                     fetch_queues_by_mailbox,
                     uid_search_results,
                     append_uid: None,
@@ -1641,6 +1645,15 @@ pub mod mock {
 
         pub fn with_select_responses(self, responses: Vec<MailboxInfo>) -> Self {
             self.state.lock().unwrap().select_responses = responses.into();
+            self
+        }
+
+        pub fn with_mailbox_info(self, mailbox: &str, info: MailboxInfo) -> Self {
+            self.state
+                .lock()
+                .unwrap()
+                .select_by_mailbox
+                .insert(mailbox.to_string(), info);
             self
         }
 

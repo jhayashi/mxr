@@ -118,6 +118,8 @@ impl MailSyncProvider for DeltaLabelProvider {
                 label_changes: vec![],
                 next_cursor: SyncCursor::from_bytes(b"delta-label-initial".to_vec()),
                 has_more: false,
+                provider_refs: vec![],
+                bins: None,
             })
         } else {
             Ok(SyncBatch {
@@ -126,6 +128,8 @@ impl MailSyncProvider for DeltaLabelProvider {
                 label_changes: self.label_changes.clone(),
                 next_cursor: SyncCursor::from_bytes(b"delta-label-follow-up".to_vec()),
                 has_more: false,
+                provider_refs: vec![],
+                bins: None,
             })
         }
     }
@@ -179,6 +183,8 @@ impl MailSyncProvider for ThreadingProvider {
             label_changes: vec![],
             next_cursor: SyncCursor::empty(),
             has_more: false,
+            provider_refs: vec![],
+            bins: None,
         })
     }
 

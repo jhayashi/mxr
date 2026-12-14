@@ -190,6 +190,8 @@ mod tests {
             has_more,
             threads_changed: vec![],
             remaining_estimate: None,
+            provider_refs: vec![],
+            bins: None,
         }
     }
 
@@ -284,6 +286,8 @@ mod tests {
                 has_more: false,
                 threads_changed: vec![],
                 remaining_estimate: None,
+                provider_refs: vec![],
+                bins: None,
             })
         }
 
@@ -343,6 +347,8 @@ mod tests {
                     has_more: false,
                     threads_changed: vec![],
                     remaining_estimate: None,
+                    provider_refs: vec![],
+                    bins: None,
                 })
             } else {
                 Err(MxrError::SyncCursorExpired {
@@ -415,6 +421,8 @@ mod tests {
                     has_more: false,
                     threads_changed: vec![],
                     remaining_estimate: None,
+                    provider_refs: vec![],
+                    bins: None,
                 })
             } else {
                 Ok(SyncBatch {
@@ -425,6 +433,8 @@ mod tests {
                     has_more: false,
                     threads_changed: vec![],
                     remaining_estimate: None,
+                    provider_refs: vec![],
+                    bins: None,
                 })
             }
         }
@@ -542,6 +552,8 @@ mod tests {
                 has_more: false,
                 threads_changed: vec![],
                 remaining_estimate: None,
+                provider_refs: vec![],
+                bins: None,
             })
         }
         async fn fetch_attachment(&self, _mid: &str, _aid: &str) -> Result<Vec<u8>, MxrError> {
@@ -2061,6 +2073,8 @@ mod tests {
                     has_more: false,
                     threads_changed: vec![],
                     remaining_estimate: None,
+                    provider_refs: vec![],
+                    bins: None,
                 },
                 SyncBatch {
                     upserted: vec![archive_msg],
@@ -2070,6 +2084,8 @@ mod tests {
                     has_more: false,
                     threads_changed: vec![],
                     remaining_estimate: None,
+                    provider_refs: vec![],
+                    bins: None,
                 },
             ])),
         };
@@ -2189,6 +2205,8 @@ mod tests {
                     has_more: false,
                     threads_changed: vec![],
                     remaining_estimate: None,
+                    provider_refs: vec![],
+                    bins: None,
                 },
                 SyncBatch {
                     upserted: vec![],
@@ -2198,6 +2216,8 @@ mod tests {
                     has_more: false,
                     threads_changed: vec![],
                     remaining_estimate: None,
+                    provider_refs: vec![],
+                    bins: None,
                 },
                 SyncBatch {
                     upserted: vec![],
@@ -2207,6 +2227,8 @@ mod tests {
                     has_more: false,
                     threads_changed: vec![],
                     remaining_estimate: None,
+                    provider_refs: vec![],
+                    bins: None,
                 },
             ])),
         };
@@ -2378,6 +2400,8 @@ mod tests {
                     has_more: false,
                     threads_changed: vec![],
                     remaining_estimate: None,
+                    provider_refs: vec![],
+                    bins: None,
                 },
                 SyncBatch {
                     upserted: vec![reply_msg, early_reply_msg],
@@ -2387,6 +2411,8 @@ mod tests {
                     has_more: false,
                     threads_changed: vec![],
                     remaining_estimate: None,
+                    provider_refs: vec![],
+                    bins: None,
                 },
                 SyncBatch {
                     upserted: vec![parent_resynced_starred, late_parent_msg],
@@ -2396,6 +2422,8 @@ mod tests {
                     has_more: false,
                     threads_changed: vec![],
                     remaining_estimate: None,
+                    provider_refs: vec![],
+                    bins: None,
                 },
             ])),
         };
@@ -2641,6 +2669,8 @@ mod tests {
                         has_more: false,
                         threads_changed: vec![],
                         remaining_estimate: None,
+                        provider_refs: vec![],
+                        bins: None,
                     }))
             }
 
@@ -2676,6 +2706,8 @@ mod tests {
                 has_more: false,
                 threads_changed: vec![],
                 remaining_estimate: None,
+                provider_refs: vec![],
+                bins: None,
             })),
         };
 
@@ -2701,5 +2733,355 @@ mod tests {
             !changed_ids.contains(&fresh_thread),
             "threads_changed must not emit a tombstone for the discarded incoming thread id"
         );
+    }
+
+    const ALL_MAIL: &str = "[Gmail]/All Mail";
+
+    fn gmail_bins_provider(
+        account_id: &AccountId,
+        batches: Vec<SyncBatch>,
+    ) -> ScriptedSyncProvider {
+        ScriptedSyncProvider {
+            account_id: account_id.clone(),
+            native_threading: true,
+            labels: vec![
+                scripted_label(account_id, "INBOX", "INBOX", Some(Role::Inbox)),
+                scripted_label(account_id, "Trash", "TRASH", Some(Role::Trash)),
+                scripted_label(account_id, "Spam", "SPAM", Some(Role::Spam)),
+                scripted_label(account_id, "Work", "Work", None),
+            ],
+            batches: std::sync::Mutex::new(batches.into()),
+        }
+    }
+
+    fn gmail_message(
+        account_id: &AccountId,
+        id: &MessageId,
+        thread_id: &ThreadId,
+        provider_id: &str,
+    ) -> SyncedMessage {
+        scripted_synced(ScriptedMessage {
+            account_id,
+            id: id.clone(),
+            provider_id,
+            thread_id: thread_id.clone(),
+            subject: "Invoice",
+            from_email: "billing@example.com",
+            message_id_header: Some("<invoice@example.com>"),
+            in_reply_to: None,
+            flags: MessageFlags::READ,
+            label_provider_ids: &["INBOX", "Work"],
+            date: chrono::Utc::now(),
+        })
+    }
+
+    fn bins_batch(
+        cursor: &str,
+        upserted: Vec<SyncedMessage>,
+        provider_refs: Vec<(&str, &str)>,
+        bins: Option<BinListing>,
+    ) -> SyncBatch {
+        SyncBatch {
+            upserted,
+            deleted_provider_ids: vec![],
+            label_changes: vec![],
+            next_cursor: SyncCursor::from_bytes(cursor.as_bytes().to_vec()),
+            has_more: false,
+            threads_changed: vec![],
+            remaining_estimate: None,
+            provider_refs: provider_refs
+                .into_iter()
+                .map(|(provider_id, provider_ref)| ProviderRef {
+                    provider_id: provider_id.to_string(),
+                    provider_ref: provider_ref.to_string(),
+                })
+                .collect(),
+            bins,
+        }
+    }
+
+    fn sorted(labels: &[String]) -> Vec<String> {
+        let mut labels = labels.to_vec();
+        labels.sort();
+        labels
+    }
+
+    /// Entries as (provider id, ref, comma-separated labels).
+    fn bin(folder: &str, label: &str, entries: &[(&str, &str, &str)]) -> BinFolder {
+        BinFolder {
+            folder: folder.to_string(),
+            label: label.to_string(),
+            entries: entries
+                .iter()
+                .map(|(provider_id, provider_ref, labels)| BinEntry {
+                    provider_id: (*provider_id).to_string(),
+                    provider_ref: (*provider_ref).to_string(),
+                    label_provider_ids: labels.split(',').map(str::to_string).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    fn listing(
+        left: &[&str],
+        trash: &[(&str, &str, &str)],
+        spam: &[(&str, &str, &str)],
+        returned: &[&str],
+    ) -> Option<BinListing> {
+        Some(BinListing {
+            left: left.iter().map(|id| (*id).to_string()).collect(),
+            trash: bin("[Gmail]/Trash", "TRASH", trash),
+            spam: bin("[Gmail]/Spam", "SPAM", spam),
+            returned: returned.iter().map(|id| (*id).to_string()).collect(),
+        })
+    }
+
+    async fn gmail_bins_world() -> (Arc<Store>, SyncEngine, AccountId) {
+        let store = Arc::new(Store::in_memory().await.unwrap());
+        let account_id = AccountId::from_provider_id("imap", "user@example.com");
+        store
+            .insert_account(&test_account(account_id.clone()))
+            .await
+            .unwrap();
+        let engine = SyncEngine::with_address_lookup(
+            store.clone(),
+            in_memory_search(),
+            Arc::new(LoadedAddressLookup::for_account(
+                account_id.clone(),
+                ["user@example.com"],
+            )),
+        );
+        (store, engine, account_id)
+    }
+
+    /// A row stored by an older release: its id comes from its All Mail
+    /// provider id, and its `X-GM-MSGID` arrives later, from the walk.
+    /// Trash, then back to the Inbox, then Spam, then Spam emptied: one row
+    /// all along, with its body, until it is gone from all three.
+    #[tokio::test]
+    async fn gmail_mail_keeps_its_row_through_trash_restore_and_spam() {
+        let (store, engine, account_id) = gmail_bins_world().await;
+        let legacy_id =
+            MessageId::from_scoped_provider_id(&account_id, "imap", &format!("{ALL_MAIL}:2"));
+        let gmail_id = MessageId::from_scoped_provider_id(&account_id, "imap:gm", "200");
+        let thread_id = ThreadId::new();
+        let all_mail_2 = format!("{ALL_MAIL}:2");
+        let all_mail_7 = format!("{ALL_MAIL}:7");
+        let provider = gmail_bins_provider(
+            &account_id,
+            vec![
+                bins_batch(
+                    "stored",
+                    vec![gmail_message(
+                        &account_id,
+                        &legacy_id,
+                        &thread_id,
+                        &all_mail_2,
+                    )],
+                    vec![],
+                    None,
+                ),
+                bins_batch("walked", vec![], vec![(all_mail_2.as_str(), "200")], None),
+                bins_batch(
+                    "trashed",
+                    vec![],
+                    vec![],
+                    listing(
+                        &[all_mail_2.as_str()],
+                        &[("[Gmail]/Trash:9", "200", "TRASH,Work")],
+                        &[],
+                        &[],
+                    ),
+                ),
+                bins_batch(
+                    "restored",
+                    vec![gmail_message(
+                        &account_id,
+                        &gmail_id,
+                        &thread_id,
+                        &all_mail_7,
+                    )],
+                    vec![(all_mail_7.as_str(), "200")],
+                    listing(&[], &[], &[], &[]),
+                ),
+                bins_batch(
+                    "spammed",
+                    vec![],
+                    vec![],
+                    listing(
+                        &[all_mail_7.as_str()],
+                        &[],
+                        &[("[Gmail]/Spam:3", "200", "SPAM")],
+                        &[],
+                    ),
+                ),
+                bins_batch("emptied", vec![], vec![], listing(&[], &[], &[], &[])),
+            ],
+        );
+
+        engine.sync_account_with_outcome(&provider).await.unwrap();
+        engine.sync_account_with_outcome(&provider).await.unwrap();
+        assert_eq!(
+            store
+                .provider_ref_of(&account_id, &all_mail_2)
+                .await
+                .unwrap(),
+            Some("200".to_string())
+        );
+
+        let trashed = engine.sync_account_with_outcome(&provider).await.unwrap();
+        assert!(trashed.deleted.message_ids.is_empty());
+        let envelope = store.get_envelope(&legacy_id).await.unwrap().unwrap();
+        assert_eq!(envelope.provider_id, "[Gmail]/Trash:9");
+        assert!(envelope.flags.contains(MessageFlags::TRASH));
+        assert!(!envelope.flags.contains(MessageFlags::SPAM));
+        assert_eq!(sorted(&envelope.label_provider_ids), vec!["TRASH", "Work"]);
+        assert!(store.get_body(&legacy_id).await.unwrap().is_some());
+
+        let restored = engine.sync_account_with_outcome(&provider).await.unwrap();
+        assert!(restored.deleted.message_ids.is_empty());
+        assert_eq!(
+            store.count_messages_by_account(&account_id).await.unwrap(),
+            1
+        );
+        assert!(store.get_envelope(&gmail_id).await.unwrap().is_none());
+        let envelope = store.get_envelope(&legacy_id).await.unwrap().unwrap();
+        assert_eq!(envelope.provider_id, all_mail_7);
+        assert!(!envelope.flags.contains(MessageFlags::TRASH));
+        assert_eq!(sorted(&envelope.label_provider_ids), vec!["INBOX", "Work"]);
+
+        engine.sync_account_with_outcome(&provider).await.unwrap();
+        let envelope = store.get_envelope(&legacy_id).await.unwrap().unwrap();
+        assert_eq!(envelope.provider_id, "[Gmail]/Spam:3");
+        assert!(envelope.flags.contains(MessageFlags::SPAM));
+        assert!(!envelope.flags.contains(MessageFlags::TRASH));
+        assert_eq!(envelope.label_provider_ids, vec!["SPAM"]);
+
+        let emptied = engine.sync_account_with_outcome(&provider).await.unwrap();
+        assert_eq!(emptied.deleted.message_ids, vec![legacy_id.clone()]);
+        assert!(store.get_envelope(&legacy_id).await.unwrap().is_none());
+        assert_eq!(
+            store.count_messages_by_account(&account_id).await.unwrap(),
+            0
+        );
+    }
+
+    /// Mail deleted outright, or sent to a bin and gone from it before the
+    /// next listing, is in neither bin: its row is deleted.
+    #[tokio::test]
+    async fn gmail_mail_in_neither_bin_is_deleted() {
+        let (store, engine, account_id) = gmail_bins_world().await;
+        let id = MessageId::from_scoped_provider_id(&account_id, "imap:gm", "200");
+        let all_mail_2 = format!("{ALL_MAIL}:2");
+        let provider = gmail_bins_provider(
+            &account_id,
+            vec![
+                bins_batch(
+                    "stored",
+                    vec![gmail_message(
+                        &account_id,
+                        &id,
+                        &ThreadId::new(),
+                        &all_mail_2,
+                    )],
+                    vec![(all_mail_2.as_str(), "200")],
+                    None,
+                ),
+                bins_batch(
+                    "deleted",
+                    vec![],
+                    vec![],
+                    listing(&[all_mail_2.as_str()], &[], &[], &[]),
+                ),
+            ],
+        );
+
+        engine.sync_account_with_outcome(&provider).await.unwrap();
+        let outcome = engine.sync_account_with_outcome(&provider).await.unwrap();
+
+        assert_eq!(outcome.deleted.message_ids, vec![id.clone()]);
+        assert!(store.get_envelope(&id).await.unwrap().is_none());
+    }
+
+    /// Without a ref nothing says where the mail went: its row stays as it
+    /// was.
+    #[tokio::test]
+    async fn gmail_mail_without_a_ref_is_left_alone_when_it_leaves_all_mail() {
+        let (store, engine, account_id) = gmail_bins_world().await;
+        let all_mail_3 = format!("{ALL_MAIL}:3");
+        let id = MessageId::from_scoped_provider_id(&account_id, "imap", &all_mail_3);
+        let provider = gmail_bins_provider(
+            &account_id,
+            vec![
+                bins_batch(
+                    "stored",
+                    vec![gmail_message(
+                        &account_id,
+                        &id,
+                        &ThreadId::new(),
+                        &all_mail_3,
+                    )],
+                    vec![],
+                    None,
+                ),
+                bins_batch(
+                    "left",
+                    vec![],
+                    vec![],
+                    listing(
+                        &[all_mail_3.as_str()],
+                        &[("[Gmail]/Trash:9", "300", "TRASH")],
+                        &[],
+                        &[],
+                    ),
+                ),
+            ],
+        );
+
+        engine.sync_account_with_outcome(&provider).await.unwrap();
+        let outcome = engine.sync_account_with_outcome(&provider).await.unwrap();
+
+        assert!(outcome.deleted.message_ids.is_empty());
+        let envelope = store.get_envelope(&id).await.unwrap().unwrap();
+        assert_eq!(envelope.provider_id, all_mail_3);
+        assert!(!envelope.flags.contains(MessageFlags::TRASH));
+        assert_eq!(sorted(&envelope.label_provider_ids), vec!["INBOX", "Work"]);
+    }
+
+    /// Mail back in All Mail that the batch has not fetched yet is not gone,
+    /// whatever the bins say.
+    #[tokio::test]
+    async fn gmail_mail_back_in_all_mail_is_not_taken_for_gone() {
+        let (store, engine, account_id) = gmail_bins_world().await;
+        let id = MessageId::from_scoped_provider_id(&account_id, "imap:gm", "200");
+        let all_mail_2 = format!("{ALL_MAIL}:2");
+        let provider = gmail_bins_provider(
+            &account_id,
+            vec![
+                bins_batch(
+                    "stored",
+                    vec![gmail_message(
+                        &account_id,
+                        &id,
+                        &ThreadId::new(),
+                        &all_mail_2,
+                    )],
+                    vec![(all_mail_2.as_str(), "200")],
+                    None,
+                ),
+                bins_batch(
+                    "restored",
+                    vec![],
+                    vec![],
+                    listing(&[all_mail_2.as_str()], &[], &[], &["200"]),
+                ),
+            ],
+        );
+
+        engine.sync_account_with_outcome(&provider).await.unwrap();
+        let outcome = engine.sync_account_with_outcome(&provider).await.unwrap();
+
+        assert!(outcome.deleted.message_ids.is_empty());
+        assert!(store.get_envelope(&id).await.unwrap().is_some());
     }
 }

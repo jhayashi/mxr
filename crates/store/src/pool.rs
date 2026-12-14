@@ -340,6 +340,7 @@ impl Store {
         for migration in MIGRATIONS {
             self.apply_migration(migration).await?;
         }
+        self.ensure_provider_ref_column().await?;
         self.backfill_account_identity().await?;
         self.repair_unsubscribe_receipts_foreign_key().await?;
 
@@ -410,6 +411,28 @@ impl Store {
                 .execute(&self.writer)
                 .await?;
         }
+        Ok(())
+    }
+
+    /// `messages.provider_ref`: the provider's own, move-invariant id for a
+    /// message (Gmail's `X-GM-MSGID` over IMAP), for finding it in Trash or
+    /// Spam and when it comes back. Added on open and never stamped in
+    /// `schema_migrations`, so a release that numbers its own migrations
+    /// later never finds one of its numbers taken; both steps are
+    /// idempotent, and a release without the column ignores it.
+    async fn ensure_provider_ref_column(&self) -> Result<(), sqlx::Error> {
+        self.add_column_if_missing(
+            "messages",
+            "provider_ref",
+            "ALTER TABLE messages ADD COLUMN provider_ref TEXT",
+        )
+        .await?;
+        sqlx::raw_sql(
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_provider_ref
+             ON messages(account_id, provider_ref) WHERE provider_ref IS NOT NULL",
+        )
+        .execute(&self.writer)
+        .await?;
         Ok(())
     }
 

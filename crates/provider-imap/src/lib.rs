@@ -24,8 +24,8 @@ pub mod types;
 use async_trait::async_trait;
 use config::ImapConfig;
 use cursor::{
-    FolderDeltaCursor, GmailChangesCursor, GmailDeltaState, GmailListedCursor, ImapBackfillCursor,
-    ImapCursor, ImapFolderBackfill, NewMailBurstCursor,
+    FolderDeltaCursor, FolderStamp, GmailBinsSeen, GmailChangesCursor, GmailDeltaState,
+    GmailListedCursor, ImapBackfillCursor, ImapCursor, ImapFolderBackfill, NewMailBurstCursor,
 };
 use futures::stream::{self, StreamExt, TryStreamExt};
 use mxr_core::id::AccountId;
@@ -49,6 +49,11 @@ const CHANGED_DISCOVERY_WINDOW_MAX: u32 = 32_000;
 /// Most removed All Mail UIDs one Gmail delta lists. Each is a provider id
 /// the store looks up, so a sparse UID span is walked over several deltas.
 const GMAIL_REMOVALS_PER_DELTA: usize = 100_000;
+/// Most stored All Mail UIDs one Gmail delta fetches `X-GM-MSGID` for, for
+/// mail fetched before mxr kept it.
+const GMAIL_REFS_PER_DELTA: usize = 10_000;
+/// UIDs per `UID FETCH (UID X-GM-MSGID)`: ids only, so far more than bodies.
+const GMAIL_REFS_FETCH_CHUNK: usize = 1_000;
 
 struct DeltaFolderSyncResult {
     folder_index: usize,
@@ -140,6 +145,10 @@ pub struct ImapProvider {
     receiver: parse::ImapReceiver,
     receiver_verifier: mxr_mail_parse::receiver_arc::ReceiverVerifier,
     gmail_all_mail_in_place: AtomicBool,
+    /// `X-GM-MSGID` of each message fetched in the current `sync_messages`
+    /// call, by provider id. Every fetch path parses through
+    /// `append_fetched_messages`; `sync_messages` hands these to the batch.
+    fetched_refs: std::sync::Mutex<Vec<ProviderRef>>,
 }
 
 impl ImapProvider {
@@ -162,6 +171,7 @@ impl ImapProvider {
             receiver,
             receiver_verifier: Default::default(),
             gmail_all_mail_in_place: AtomicBool::new(false),
+            fetched_refs: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -186,7 +196,44 @@ impl ImapProvider {
             receiver,
             receiver_verifier: Default::default(),
             gmail_all_mail_in_place: AtomicBool::new(false),
+            fetched_refs: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    async fn sync_messages_from(
+        &self,
+        cursor: &SyncCursor,
+    ) -> mxr_core::provider::Result<SyncBatch> {
+        match ImapCursor::decode(cursor)? {
+            None => self.initial_sync().await,
+            Some(decoded) => {
+                if let Some(backfill) = decoded
+                    .backfill()
+                    .filter(|backfill| backfill.gmail_all_mail)
+                    .cloned()
+                {
+                    return self.continue_gmail_backfill(&backfill).await;
+                }
+                if let Some(state) = decoded.clone().into_generic_backfill() {
+                    return self.continue_generic_backfill(state).await;
+                }
+                let gmail = decoded.gmail_delta_state();
+                let gmail_new_mail = decoded.gmail_new_mail();
+                let folder_delta = decoded.folder_delta();
+                let mailboxes = decoded.into_mailboxes();
+                self.delta_sync(&mailboxes, gmail, gmail_new_mail, folder_delta)
+                    .await
+            }
+        }
+    }
+
+    fn take_fetched_refs(&self) -> Vec<ProviderRef> {
+        std::mem::take(
+            &mut *self
+                .fetched_refs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     fn record_gmail_in_place_mode(&self, enabled: bool) {
@@ -264,6 +311,40 @@ impl ImapProvider {
                     .find(|folder| Self::is_gmail_all_mail_name(&folder.name))
             })
             .cloned()
+    }
+
+    /// Gmail's Trash and Spam, by SPECIAL-USE. Either one hidden from IMAP
+    /// gives `None`: mail that left All Mail may be in it, so nothing moves.
+    fn gmail_bins(folders: &[FolderInfo]) -> Option<(FolderInfo, FolderInfo)> {
+        let by_use = |uses: &[&str]| {
+            folders
+                .iter()
+                .find(|folder| {
+                    folder
+                        .special_use
+                        .as_deref()
+                        .is_some_and(|found| uses.iter().any(|u| found.eq_ignore_ascii_case(u)))
+                })
+                .cloned()
+        };
+        by_use(&["\\Trash"]).zip(by_use(&["\\Junk", "\\Spam"]))
+    }
+
+    /// Trash and Spam as `STATUS` showed them, or `None` when it left out a
+    /// count: they are then listed in full every delta.
+    fn gmail_bin_stamps(trash: &FolderInfo, spam: &FolderInfo) -> Option<GmailBinsSeen> {
+        let stamp = |folder: &FolderInfo| {
+            Some(FolderStamp {
+                uid_validity: folder.uid_validity?,
+                uid_next: folder.uid_next?,
+                exists: folder.total_count?,
+                highest_modseq: folder.highest_modseq,
+            })
+        };
+        Some(GmailBinsSeen {
+            trash: stamp(trash)?,
+            spam: stamp(spam)?,
+        })
     }
 
     fn gmail_fetch_query() -> &'static str {
@@ -562,40 +643,23 @@ impl ImapProvider {
     /// the next delta goes on from there as after an unchanged search; if mail
     /// left below it meanwhile, the counts differ and the walk starts again.
     /// Returns the removed UIDs in order, what to keep for the next delta (a
-    /// search that fails keeps the last one's), and whether UIDs are left to
-    /// diff.
-    async fn gmail_uids_gone_from_all_mail(
-        session: &mut dyn session::ImapSession,
+    /// search that failed, `None` here, keeps the last one's), and whether
+    /// UIDs are left to diff.
+    fn gmail_uids_gone_from_all_mail(
         mailbox: &str,
+        listed: Option<&[u32]>,
         old_uid_next: u32,
         exists: u32,
         previous: Option<GmailListedCursor>,
     ) -> (Vec<u32>, Option<GmailListedCursor>, bool) {
-        if old_uid_next <= 1 {
+        let Some(listed) = listed.filter(|_| old_uid_next > 1) else {
             return (Vec::new(), previous, false);
-        }
-        let listed = match session.uid_search("ALL").await {
-            Ok(listed) => listed,
-            Err(error) => {
-                warn!(
-                    mailbox = %mailbox,
-                    error = %error,
-                    "Gmail All Mail search failed; removing nothing"
-                );
-                return (Vec::new(), previous, false);
-            }
         };
-        if listed.is_empty() || listed.len() < exists as usize {
-            warn!(
-                mailbox = %mailbox,
-                listed = listed.len(),
-                exists,
-                "Gmail All Mail search listed fewer messages than SELECT; removing nothing"
-            );
+        if !Self::gmail_search_is_whole(mailbox, listed, exists) {
             return (Vec::new(), previous, false);
         }
         let lowest = listed.iter().copied().min().unwrap_or(1);
-        let listed: HashSet<u32> = listed.into_iter().collect();
+        let listed: HashSet<u32> = listed.iter().copied().collect();
         let listed_below = |below: u32| {
             u32::try_from(
                 listed
@@ -630,6 +694,190 @@ impl ImapProvider {
         (gone, Some(now), below < old_uid_next)
     }
 
+    /// An empty search, or one listing fewer messages than SELECT's EXISTS,
+    /// may be cut short: nothing is decided from it.
+    fn gmail_search_is_whole(mailbox: &str, listed: &[u32], exists: u32) -> bool {
+        if listed.is_empty() || listed.len() < exists as usize {
+            warn!(
+                mailbox = %mailbox,
+                listed = listed.len(),
+                exists,
+                "Gmail All Mail search listed fewer messages than SELECT; removing nothing"
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Fetches `X-GM-MSGID` for the highest listed UIDs below `below`, at
+    /// most `GMAIL_REFS_PER_DELTA` of them, into `refs`. Returns where the
+    /// walk goes on from: the lowest UID fetched, or 0 once it reached the
+    /// bottom. A failed fetch keeps `below`, and the next delta tries again.
+    async fn gmail_refs_page(
+        session: &mut dyn session::ImapSession,
+        mailbox: &str,
+        listed: &[u32],
+        below: u32,
+        refs: &mut Vec<ProviderRef>,
+    ) -> u32 {
+        let mut page: Vec<u32> = listed.iter().copied().filter(|&uid| uid < below).collect();
+        page.sort_unstable();
+        page.dedup();
+        let start = page.len().saturating_sub(GMAIL_REFS_PER_DELTA);
+        let page = &page[start..];
+        for chunk in page.chunks(GMAIL_REFS_FETCH_CHUNK) {
+            match session
+                .uid_fetch(&Self::uid_set_of(chunk), "(UID X-GM-MSGID)")
+                .await
+            {
+                Ok(fetched) => refs.extend(fetched.into_iter().filter_map(|message| {
+                    let gmail_msg_id = message.gmail_msg_id?;
+                    chunk.binary_search(&message.uid).ok()?;
+                    Some(ProviderRef {
+                        provider_id: folders::format_provider_id(mailbox, message.uid),
+                        provider_ref: gmail_msg_id.to_string(),
+                    })
+                })),
+                Err(error) => {
+                    warn!(
+                        mailbox = %mailbox,
+                        error = %error,
+                        "Fetching X-GM-MSGID for stored Gmail mail failed; trying again next sync"
+                    );
+                    return below;
+                }
+            }
+        }
+        if start == 0 {
+            0
+        } else {
+            page[0]
+        }
+    }
+
+    /// Lists one bin in full: each message's UID, `X-GM-MSGID` and labels,
+    /// the bin's own `label` among them. `None` unless the listing has a
+    /// tagged OK and as many messages as SELECT's EXISTS, each with an
+    /// `X-GM-MSGID`: a message missing from it would be taken for gone.
+    async fn list_gmail_bin(
+        session: &mut dyn session::ImapSession,
+        bin: &FolderInfo,
+        label: &str,
+    ) -> Option<BinFolder> {
+        let listing = BinFolder {
+            folder: bin.name.clone(),
+            label: label.to_string(),
+            entries: Vec::new(),
+        };
+        let info = match session.select(&bin.name).await {
+            Ok(info) => info,
+            Err(error) => {
+                warn!(mailbox = %bin.name, error = %error, "Selecting a Gmail bin failed; moving nothing");
+                return None;
+            }
+        };
+        if info.exists == 0 {
+            return Some(listing);
+        }
+        let fetched = match session
+            .uid_fetch("1:*", "(UID X-GM-MSGID X-GM-LABELS)")
+            .await
+        {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                warn!(mailbox = %bin.name, error = %error, "Listing a Gmail bin failed; moving nothing");
+                return None;
+            }
+        };
+        let mut seen = HashSet::new();
+        let mut entries = Vec::with_capacity(fetched.len());
+        for message in fetched {
+            let Some(gmail_msg_id) = message.gmail_msg_id else {
+                warn!(mailbox = %bin.name, uid = message.uid, "Gmail bin listed a message without X-GM-MSGID; moving nothing");
+                return None;
+            };
+            if !seen.insert(message.uid) {
+                continue;
+            }
+            let mut label_provider_ids = vec![label.to_string()];
+            for gmail_label in &message.gmail_labels {
+                if let Some(provider_id) = folders::normalize_gmail_label_provider_id(gmail_label) {
+                    if !label_provider_ids.contains(&provider_id) {
+                        label_provider_ids.push(provider_id);
+                    }
+                }
+            }
+            entries.push(BinEntry {
+                provider_id: folders::format_provider_id(&bin.name, message.uid),
+                provider_ref: gmail_msg_id.to_string(),
+                label_provider_ids,
+            });
+        }
+        if entries.len() != info.exists as usize {
+            warn!(
+                mailbox = %bin.name,
+                listed = entries.len(),
+                exists = info.exists,
+                "Gmail bin listing is not whole; moving nothing"
+            );
+            return None;
+        }
+        Some(BinFolder { entries, ..listing })
+    }
+
+    /// Lists Trash and Spam in full, then goes back to All Mail for the
+    /// `X-GM-MSGID` of mail this delta has not stored: what arrived since
+    /// it fetched new mail up to `fetched_below`, and what failed to parse.
+    /// A message restored from a bin while the bins were listed is among
+    /// them, and so is not taken for gone. `None` if any step fails.
+    async fn list_gmail_bins(
+        session: &mut dyn session::ImapSession,
+        all_mail: &FolderInfo,
+        expected_uid_validity: u32,
+        (trash, spam): (&FolderInfo, &FolderInfo),
+        fetched_below: u32,
+        unstored: &[u32],
+    ) -> Option<(BinFolder, BinFolder, Vec<String>)> {
+        let trash = Self::list_gmail_bin(session, trash, "TRASH").await?;
+        let spam = Self::list_gmail_bin(session, spam, "SPAM").await?;
+        let info = match session.select(&all_mail.name).await {
+            Ok(info) if info.uid_validity == expected_uid_validity => info,
+            Ok(_) => {
+                warn!(mailbox = %all_mail.name, "Gmail All Mail UIDVALIDITY changed while listing bins; moving nothing");
+                return None;
+            }
+            Err(error) => {
+                warn!(mailbox = %all_mail.name, error = %error, "Selecting Gmail All Mail again failed; moving nothing");
+                return None;
+            }
+        };
+        let mut sets = Vec::new();
+        if !unstored.is_empty() {
+            let mut uids = unstored.to_vec();
+            uids.sort_unstable();
+            uids.dedup();
+            sets.push(Self::uid_set_of(&uids));
+        }
+        if info.uid_next > fetched_below {
+            sets.push(format!("{}:{}", fetched_below.max(1), info.uid_next - 1));
+        }
+        let mut returned = Vec::new();
+        for set in sets {
+            match session.uid_fetch(&set, "(UID X-GM-MSGID)").await {
+                Ok(fetched) => returned.extend(
+                    fetched
+                        .into_iter()
+                        .filter_map(|message| message.gmail_msg_id)
+                        .map(|gmail_msg_id| gmail_msg_id.to_string()),
+                ),
+                Err(error) => {
+                    warn!(mailbox = %all_mail.name, error = %error, "Fetching X-GM-MSGID of unstored All Mail failed; moving nothing");
+                    return None;
+                }
+            }
+        }
+        Some((trash, spam, returned))
+    }
 
     fn reserve_budget(remaining: &AtomicUsize, wanted: usize) -> usize {
         let mut current = remaining.load(Ordering::Acquire);
@@ -1093,6 +1341,15 @@ impl ImapProvider {
                 request.receiver,
             ) {
                 Ok(mut sm) => {
+                    if let Some(gmail_msg_id) = msg.gmail_msg_id {
+                        self.fetched_refs
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(ProviderRef {
+                                provider_id: sm.envelope.provider_id.clone(),
+                                provider_ref: gmail_msg_id.to_string(),
+                            });
+                    }
                     if matches!(request.receiver, parse::ImapReceiver::Gmail) {
                         if let Some(raw) = &msg.body {
                             sm.arrival = self
@@ -1496,6 +1753,8 @@ impl ImapProvider {
             has_more,
             threads_changed: vec![],
             remaining_estimate: None,
+            provider_refs: vec![],
+            bins: None,
         })
     }
 
@@ -1540,6 +1799,7 @@ impl ImapProvider {
                     .delta_gmail_all_mail_sync(
                         old_mailboxes,
                         all_mail,
+                        Self::gmail_bins(&folders),
                         capabilities,
                         gmail,
                         gmail_new_mail,
@@ -1632,6 +1892,8 @@ impl ImapProvider {
             has_more,
             threads_changed: vec![],
             remaining_estimate: None,
+            provider_refs: vec![],
+            bins: None,
         })
     }
 
@@ -1669,6 +1931,8 @@ impl ImapProvider {
             has_more,
             threads_changed: vec![],
             remaining_estimate: None,
+            provider_refs: vec![],
+            bins: None,
         }
     }
 
@@ -1676,11 +1940,14 @@ impl ImapProvider {
         &self,
         old_mailboxes: &[ImapMailboxCursor],
         all_mail: FolderInfo,
+        bins: Option<(FolderInfo, FolderInfo)>,
         capabilities: ImapCapabilities,
         GmailDeltaState {
             changes,
             retry_uids,
             listed,
+            refs_below,
+            bins: bins_seen,
         }: GmailDeltaState,
         gmail_new_mail: Option<NewMailBurstCursor>,
     ) -> mxr_core::provider::Result<SyncBatch> {
@@ -1856,14 +2123,34 @@ impl ImapProvider {
             new_mail_left = outcome.burst_left;
         }
 
-        let (gone, listed, more_removals) = Self::gmail_uids_gone_from_all_mail(
-            &mut *session,
-            &all_mail.name,
-            old_mailbox.uid_next,
-            mailbox_info.exists,
-            listed,
-        )
-        .await;
+        let refs_pending = bins.is_some() && refs_below != Some(0) && old_mailbox.uid_next > 1;
+        let search = if bins.is_some() {
+            match session.uid_search("ALL").await {
+                Ok(listed) => Some(listed),
+                Err(error) => {
+                    warn!(
+                        mailbox = %all_mail.name,
+                        error = %error,
+                        "Gmail All Mail search failed; removing nothing"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let previous_listed = listed;
+        let (mut gone, mut listed, more_removals) = if bins.is_some() {
+            Self::gmail_uids_gone_from_all_mail(
+                &all_mail.name,
+                search.as_deref(),
+                old_mailbox.uid_next,
+                mailbox_info.exists,
+                previous_listed,
+            )
+        } else {
+            (Vec::new(), previous_listed, false)
+        };
         let is_gone = |uid: u32| gone.binary_search(&uid).is_ok();
         if !gone.is_empty() {
             synced.retain(|message| {
@@ -1885,18 +2172,78 @@ impl ImapProvider {
                 .highest_modseq
                 .zip(mailbox.highest_modseq)
                 .is_some_and(|(now, saved)| now > saved);
-        let deleted_provider_ids = gone
-            .into_iter()
-            .map(|uid| folders::format_provider_id(&all_mail.name, uid))
-            .collect();
+
+        let whole_search = search.as_deref().filter(|listed| {
+            Self::gmail_search_is_whole(&all_mail.name, listed, mailbox_info.exists)
+        });
+        let mut provider_refs = Vec::new();
+        let mut refs_progressed = false;
+        let refs_below = match whole_search {
+            Some(listed) if refs_pending => {
+                let below = refs_below.unwrap_or(old_mailbox.uid_next);
+                let next = Self::gmail_refs_page(
+                    &mut *session,
+                    &all_mail.name,
+                    listed,
+                    below,
+                    &mut provider_refs,
+                )
+                .await;
+                refs_progressed = next < below;
+                Some(next)
+            }
+            _ => refs_below,
+        };
+
+        let mut bins_listed = None;
+        let mut bins_seen = bins_seen;
+        if let Some((trash, spam)) = &bins {
+            let stamps = Self::gmail_bin_stamps(trash, spam);
+            if !gone.is_empty() || stamps.is_none() || stamps != bins_seen {
+                let caught_up = walk_left.is_none() && new_mail_left.is_none();
+                let listing = if caught_up {
+                    Self::list_gmail_bins(
+                        &mut *session,
+                        &all_mail,
+                        mailbox.uid_validity,
+                        (trash, spam),
+                        mailbox.uid_next,
+                        &retry_uids,
+                    )
+                    .await
+                } else {
+                    None
+                };
+                match listing {
+                    Some((trash, spam, returned)) => {
+                        bins_listed = Some(BinListing {
+                            left: gone
+                                .iter()
+                                .map(|&uid| folders::format_provider_id(&all_mail.name, uid))
+                                .collect(),
+                            trash,
+                            spam,
+                            returned,
+                        });
+                        bins_seen = stamps;
+                    }
+                    None => {
+                        gone.clear();
+                        listed = previous_listed;
+                    }
+                }
+            }
+        }
+
         let has_more = walk_left.is_some()
             || new_mail_left.is_some()
             || modseq_advanced_during_walk
-            || more_removals;
+            || (more_removals && bins_listed.is_some())
+            || (refs_progressed && refs_below != Some(0));
         let _ = session.logout().await;
         Ok(SyncBatch {
             upserted: synced,
-            deleted_provider_ids,
+            deleted_provider_ids: vec![],
             label_changes: vec![],
             next_cursor: ImapCursor::new_gmail_delta(
                 mailbox,
@@ -1906,10 +2253,13 @@ impl ImapProvider {
             )
             .with_gmail_new_mail(new_mail_left)
             .with_gmail_listed(listed)
+            .with_gmail_refs_and_bins(refs_below, bins_seen)
             .encode(),
             has_more,
             threads_changed: vec![],
             remaining_estimate: None,
+            provider_refs,
+            bins: bins_listed,
         })
     }
 
@@ -2422,27 +2772,13 @@ impl MailSyncProvider for ImapProvider {
     }
 
     async fn sync_messages(&self, cursor: &SyncCursor) -> mxr_core::provider::Result<SyncBatch> {
-        match ImapCursor::decode(cursor)? {
-            None => self.initial_sync().await,
-            Some(decoded) => {
-                if let Some(backfill) = decoded
-                    .backfill()
-                    .filter(|backfill| backfill.gmail_all_mail)
-                    .cloned()
-                {
-                    return self.continue_gmail_backfill(&backfill).await;
-                }
-                if let Some(state) = decoded.clone().into_generic_backfill() {
-                    return self.continue_generic_backfill(state).await;
-                }
-                let gmail = decoded.gmail_delta_state();
-                let gmail_new_mail = decoded.gmail_new_mail();
-                let folder_delta = decoded.folder_delta();
-                let mailboxes = decoded.into_mailboxes();
-                self.delta_sync(&mailboxes, gmail, gmail_new_mail, folder_delta)
-                    .await
-            }
+        self.take_fetched_refs();
+        let mut batch = self.sync_messages_from(cursor).await?;
+        let fetched_refs = self.take_fetched_refs();
+        if !fetched_refs.is_empty() {
+            batch.provider_refs.splice(0..0, fetched_refs);
         }
+        Ok(batch)
     }
 
     async fn fetch_message(
@@ -4385,21 +4721,43 @@ mod tests {
         );
     }
 
+    /// Trash and Spam, shown to IMAP and empty.
+    fn with_gmail_bins(mut factory: MockImapSessionFactory) -> MockImapSessionFactory {
+        factory.folders.extend([
+            folder_info("Trash", Some("\\Trash")),
+            folder_info("Spam", Some("\\Junk")),
+        ]);
+        factory
+            .with_mailbox_info("Trash", mailbox_info(1, 1, 0))
+            .with_mailbox_info("Spam", mailbox_info(1, 1, 0))
+    }
+
     fn gmail_all_mail_after_deletes(
         uid_next: u32,
         exists: u32,
         listed: Vec<u32>,
     ) -> MockImapSessionFactory {
-        MockImapSessionFactory::new(
-            mailbox_info(1, uid_next, exists),
-            vec![],
-            vec![folder_info("All Mail", Some("\\All"))],
+        with_gmail_bins(
+            MockImapSessionFactory::new(
+                mailbox_info(1, uid_next, exists),
+                vec![],
+                vec![folder_info("All Mail", Some("\\All"))],
+            )
+            .with_capabilities(ImapCapabilities {
+                x_gm_ext_1: true,
+                ..Default::default()
+            })
+            .with_uid_search("All Mail", listed),
         )
-        .with_capabilities(ImapCapabilities {
-            x_gm_ext_1: true,
-            ..Default::default()
-        })
-        .with_uid_search("All Mail", listed)
+    }
+
+    /// The stored mail a batch says left All Mail.
+    fn left_all_mail(batch: &SyncBatch) -> Vec<String> {
+        batch
+            .bins
+            .as_ref()
+            .map(|bins| bins.left.clone())
+            .unwrap_or_default()
     }
 
     async fn gmail_delta_removals(uid_next: u32, factory: MockImapSessionFactory) -> Vec<String> {
@@ -4411,11 +4769,9 @@ mod tests {
             uid_next,
             highest_modseq: None,
         }]);
-        provider
-            .sync_messages(&cursor)
-            .await
-            .unwrap()
-            .deleted_provider_ids
+        let batch = provider.sync_messages(&cursor).await.unwrap();
+        assert!(batch.deleted_provider_ids.is_empty());
+        left_all_mail(&batch)
     }
 
     #[tokio::test]
@@ -4445,14 +4801,15 @@ mod tests {
     /// UID 4 arrived. The answer still lists as many as SELECT's EXISTS.
     #[tokio::test]
     async fn gmail_delta_leaves_mail_that_left_all_mail_out_of_the_upserts() {
-        let factory = gmail_condstore_factory(4, 12, vec![]).with_mailbox_fetch_results(
-            "All Mail",
-            vec![1, 3, 4],
-            vec![
-                Ok(vec![uid_only(2)]),
-                Ok(vec![make_fetched_message(2, "Trashed", "bob@example.com")]),
-            ],
-        );
+        let factory = with_gmail_bins(gmail_condstore_factory(4, 12, vec![]))
+            .with_mailbox_fetch_results(
+                "All Mail",
+                vec![1, 3, 4],
+                vec![
+                    Ok(vec![uid_only(2)]),
+                    Ok(vec![make_fetched_message(2, "Trashed", "bob@example.com")]),
+                ],
+            );
         let provider =
             ImapProvider::with_session_factory(AccountId::new(), test_config(), Box::new(factory));
 
@@ -4461,7 +4818,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(batch.deleted_provider_ids, vec!["All Mail:2"]);
+        assert_eq!(left_all_mail(&batch), vec!["All Mail:2"]);
         let stored: Vec<_> = batch
             .upserted
             .iter()
@@ -4516,7 +4873,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(batch.deleted_provider_ids, vec!["All Mail:6"]);
+        assert_eq!(left_all_mail(&batch), vec!["All Mail:6"]);
         assert_eq!(
             gmail_listed(&batch.next_cursor),
             Some(GmailListedCursor {
@@ -4541,7 +4898,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            batch.deleted_provider_ids,
+            left_all_mail(&batch),
             vec!["All Mail:2", "All Mail:3", "All Mail:4", "All Mail:6"]
         );
     }
@@ -4558,7 +4915,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(batch.deleted_provider_ids.is_empty());
+        assert!(left_all_mail(&batch).is_empty());
         assert_eq!(gmail_listed(&batch.next_cursor), Some(LISTED_1_3_5));
     }
 
@@ -4582,7 +4939,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(batch.deleted_provider_ids, vec!["All Mail:2"]);
+        assert_eq!(left_all_mail(&batch), vec!["All Mail:2"]);
         assert_eq!(gmail_state(&batch.next_cursor).2, Vec::<u32>::new());
     }
 
@@ -4614,8 +4971,8 @@ mod tests {
         loop {
             let batch = provider.sync_messages(&cursor).await.unwrap();
             deltas += 1;
-            assert!(batch.deleted_provider_ids.len() <= GMAIL_REMOVALS_PER_DELTA);
-            removed.extend(batch.deleted_provider_ids);
+            assert!(left_all_mail(&batch).len() <= GMAIL_REMOVALS_PER_DELTA);
+            removed.extend(left_all_mail(&batch));
             cursor = batch.next_cursor;
             if !batch.has_more {
                 break;
@@ -4650,9 +5007,7 @@ mod tests {
         .await
         .unwrap();
         assert!(first.has_more);
-        assert!(!first
-            .deleted_provider_ids
-            .contains(&"All Mail:3".to_string()));
+        assert!(!left_all_mail(&first).contains(&"All Mail:3".to_string()));
 
         let second = ImapProvider::with_session_factory(
             AccountId::new(),
@@ -4667,10 +5022,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(
-            second.deleted_provider_ids[..2],
-            ["All Mail:2", "All Mail:3"]
-        );
+        assert_eq!(left_all_mail(&second)[..2], ["All Mail:2", "All Mail:3"]);
     }
 
     #[tokio::test]
@@ -4690,6 +5042,312 @@ mod tests {
         let factory = gmail_all_mail_after_deletes(6, 3, vec![1, 3, 5]).with_failing_uid_search();
         let removed = gmail_delta_removals(6, factory).await;
         assert!(removed.is_empty(), "{removed:?}");
+    }
+
+    /// A Trash or Spam listing line: UID, `X-GM-MSGID` and labels only.
+    fn bin_message(uid: u32, gmail_msg_id: u64, labels: &[&str]) -> FetchedMessage {
+        FetchedMessage {
+            gmail_msg_id: Some(gmail_msg_id),
+            gmail_labels: labels.iter().map(|label| (*label).to_string()).collect(),
+            ..uid_only(uid)
+        }
+    }
+
+    fn ref_of(provider_id: &str, provider_ref: &str) -> ProviderRef {
+        ProviderRef {
+            provider_id: provider_id.to_string(),
+            provider_ref: provider_ref.to_string(),
+        }
+    }
+
+    async fn gmail_delta(factory: MockImapSessionFactory, cursor: &SyncCursor) -> SyncBatch {
+        ImapProvider::with_session_factory(AccountId::new(), test_config(), Box::new(factory))
+            .sync_messages(cursor)
+            .await
+            .unwrap()
+    }
+
+    /// UID 2 left All Mail. Trash and Spam are listed in full, each message
+    /// with its `X-GM-MSGID` and labels, and nothing is deleted outright.
+    #[tokio::test]
+    async fn gmail_delta_lists_trash_and_spam_when_mail_left_all_mail() {
+        let factory = gmail_all_mail_after_deletes(4, 2, vec![1, 3])
+            .with_mailbox_info("Trash", mailbox_info(1, 10, 1))
+            .with_mailbox_fetch_results(
+                "Trash",
+                vec![],
+                vec![Ok(vec![bin_message(9, 200, &["Work", "\\Trash"])])],
+            )
+            .with_mailbox_info("Spam", mailbox_info(1, 6, 1))
+            .with_mailbox_fetch_results("Spam", vec![], vec![Ok(vec![bin_message(5, 300, &[])])]);
+
+        let batch = gmail_delta(factory, &all_mail_cursor(4)).await;
+
+        assert!(batch.deleted_provider_ids.is_empty());
+        let bins = batch.bins.expect("both bins listed");
+        assert_eq!(bins.left, vec!["All Mail:2"]);
+        assert_eq!(bins.trash.folder, "Trash");
+        assert_eq!(bins.trash.label, "TRASH");
+        assert_eq!(
+            bins.trash.entries,
+            vec![BinEntry {
+                provider_id: "Trash:9".into(),
+                provider_ref: "200".into(),
+                label_provider_ids: vec!["TRASH".into(), "Work".into()],
+            }]
+        );
+        assert_eq!(
+            bins.spam.entries,
+            vec![BinEntry {
+                provider_id: "Spam:5".into(),
+                provider_ref: "300".into(),
+                label_provider_ids: vec!["SPAM".into()],
+            }]
+        );
+        assert!(bins.returned.is_empty());
+    }
+
+    /// With Trash hidden from IMAP, mail that left All Mail may be in it:
+    /// nothing is searched, moved or deleted, and the last search is kept.
+    #[tokio::test]
+    async fn gmail_delta_moves_nothing_while_trash_is_hidden() {
+        let factory = MockImapSessionFactory::new(
+            mailbox_info(1, 8, 4),
+            vec![],
+            vec![
+                folder_info("All Mail", Some("\\All")),
+                folder_info("Spam", Some("\\Junk")),
+            ],
+        )
+        .with_capabilities(ImapCapabilities {
+            x_gm_ext_1: true,
+            ..Default::default()
+        })
+        .with_uid_search("All Mail", vec![1, 3, 5, 7]);
+        let log = factory.log.clone();
+
+        let batch = gmail_delta(factory, &gmail_cursor_after_a_search(8)).await;
+
+        assert!(batch.deleted_provider_ids.is_empty());
+        assert!(batch.bins.is_none());
+        assert!(batch.provider_refs.is_empty());
+        assert_eq!(gmail_listed(&batch.next_cursor), Some(LISTED_1_3_5));
+        let commands = log.lock().unwrap().commands.clone();
+        assert!(
+            !commands
+                .iter()
+                .any(|command| command.starts_with("UID SEARCH")),
+            "{commands:?}"
+        );
+    }
+
+    /// Trash's EXISTS says 2 and the listing has 1: the other message might
+    /// be mail that left All Mail. Nothing moves, and the next delta finds
+    /// UID 6 gone again.
+    #[tokio::test]
+    async fn gmail_delta_moves_nothing_on_a_partial_trash_listing() {
+        let factory = gmail_all_mail_after_deletes(8, 4, vec![1, 3, 5, 7])
+            .with_mailbox_info("Trash", mailbox_info(1, 10, 2))
+            .with_mailbox_fetch_results("Trash", vec![], vec![Ok(vec![bin_message(9, 200, &[])])]);
+
+        let batch = gmail_delta(factory, &gmail_cursor_after_a_search(8)).await;
+
+        assert!(batch.deleted_provider_ids.is_empty());
+        assert!(batch.bins.is_none());
+        assert!(!batch.has_more);
+        assert_eq!(gmail_listed(&batch.next_cursor), Some(LISTED_1_3_5));
+    }
+
+    /// Mail arrived in All Mail while the bins were listed: its
+    /// `X-GM-MSGID` is named, so a row with that ref is not taken for gone.
+    #[tokio::test]
+    async fn gmail_delta_names_mail_that_came_back_while_it_listed_the_bins() {
+        let factory = gmail_all_mail_after_deletes(4, 2, vec![1, 3])
+            .with_select_responses(vec![mailbox_info(1, 4, 2), mailbox_info(1, 5, 3)])
+            .with_mailbox_fetch_results(
+                "All Mail",
+                vec![1, 3],
+                vec![
+                    Ok(vec![bin_message(1, 101, &[]), bin_message(3, 103, &[])]),
+                    Ok(vec![bin_message(4, 200, &[])]),
+                ],
+            );
+        let log = factory.log.clone();
+
+        let batch = gmail_delta(factory, &all_mail_cursor(4)).await;
+
+        let bins = batch.bins.expect("both bins listed");
+        assert_eq!(bins.left, vec!["All Mail:2"]);
+        assert_eq!(bins.returned, vec!["200"]);
+        assert_eq!(
+            batch.provider_refs,
+            vec![ref_of("All Mail:1", "101"), ref_of("All Mail:3", "103")]
+        );
+        let fetches: Vec<_> = log
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|command| command.starts_with("UID FETCH"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            fetches,
+            vec![
+                "UID FETCH 1,3 (UID X-GM-MSGID)".to_string(),
+                "UID FETCH 4:4 (UID X-GM-MSGID)".to_string(),
+            ]
+        );
+    }
+
+    fn stamped(name: &str, special_use: &str, uid_next: u32, exists: u32) -> FolderInfo {
+        FolderInfo {
+            uid_validity: Some(1),
+            uid_next: Some(uid_next),
+            total_count: Some(exists),
+            ..folder_info(name, Some(special_use))
+        }
+    }
+
+    /// Nothing left All Mail and neither bin changed since it was listed:
+    /// neither is selected again.
+    #[tokio::test]
+    async fn gmail_delta_leaves_unchanged_bins_alone() {
+        let mut factory = gmail_all_mail_after_deletes(4, 3, vec![1, 2, 3]);
+        factory.folders = vec![
+            folder_info("All Mail", Some("\\All")),
+            stamped("Trash", "\\Trash", 10, 1),
+            stamped("Spam", "\\Junk", 6, 0),
+        ];
+        let log = factory.log.clone();
+        let seen = GmailBinsSeen {
+            trash: FolderStamp {
+                uid_validity: 1,
+                uid_next: 10,
+                exists: 1,
+                highest_modseq: None,
+            },
+            spam: FolderStamp {
+                uid_validity: 1,
+                uid_next: 6,
+                exists: 0,
+                highest_modseq: None,
+            },
+        };
+        let cursor = ImapCursor::new_gmail_delta(
+            ImapMailboxCursor {
+                mailbox: "All Mail".into(),
+                uid_validity: 1,
+                uid_next: 4,
+                highest_modseq: None,
+            },
+            None,
+            None,
+            vec![],
+        )
+        .with_gmail_refs_and_bins(Some(0), Some(seen))
+        .encode();
+
+        let batch = gmail_delta(factory, &cursor).await;
+
+        assert!(batch.bins.is_none());
+        let commands = log.lock().unwrap().commands.clone();
+        assert!(
+            !commands.contains(&"SELECT Trash".to_string()),
+            "{commands:?}"
+        );
+        assert!(
+            !commands.contains(&"SELECT Spam".to_string()),
+            "{commands:?}"
+        );
+        let state = ImapCursor::decode(&batch.next_cursor)
+            .unwrap()
+            .unwrap()
+            .gmail_delta_state();
+        assert_eq!(state.bins, Some(seen));
+        assert_eq!(state.refs_below, Some(0));
+    }
+
+    /// The walk for older rows' `X-GM-MSGID` takes the highest stored UIDs
+    /// first, a page per delta, and asks for the next delta while it has
+    /// more to walk.
+    #[tokio::test]
+    async fn gmail_delta_walks_stored_mail_for_its_x_gm_msgid() {
+        let page = u32::try_from(GMAIL_REFS_PER_DELTA).unwrap();
+        let listed: Vec<u32> = (1..=page + 2).collect();
+        let first_page: Vec<FetchedMessage> = (3..=page + 2)
+            .map(|uid| bin_message(uid, u64::from(uid) + 1_000, &[]))
+            .collect();
+        let factory = gmail_all_mail_after_deletes(page + 3, page + 2, listed.clone())
+            .with_mailbox_fetch_results(
+                "All Mail",
+                listed,
+                first_page
+                    .chunks(GMAIL_REFS_FETCH_CHUNK)
+                    .map(|chunk| Ok(chunk.to_vec()))
+                    .collect(),
+            );
+
+        let first = gmail_delta(factory, &all_mail_cursor(page + 3)).await;
+
+        assert_eq!(first.provider_refs.len(), GMAIL_REFS_PER_DELTA);
+        assert_eq!(
+            first.provider_refs.last(),
+            Some(&ref_of(
+                &format!("All Mail:{}", page + 2),
+                &(u64::from(page) + 1_002).to_string()
+            ))
+        );
+        assert!(first.has_more);
+        let state = ImapCursor::decode(&first.next_cursor)
+            .unwrap()
+            .unwrap()
+            .gmail_delta_state();
+        assert_eq!(state.refs_below, Some(3));
+
+        let factory = gmail_all_mail_after_deletes(page + 3, page + 2, vec![])
+            .with_mailbox_fetch_results(
+                "All Mail",
+                (1..=page + 2).collect(),
+                vec![Ok(vec![
+                    bin_message(1, 1_001, &[]),
+                    bin_message(2, 1_002, &[]),
+                ])],
+            );
+        let second = gmail_delta(factory, &first.next_cursor).await;
+
+        assert_eq!(
+            second.provider_refs,
+            vec![ref_of("All Mail:1", "1001"), ref_of("All Mail:2", "1002")]
+        );
+        assert!(!second.has_more);
+        let state = ImapCursor::decode(&second.next_cursor)
+            .unwrap()
+            .unwrap()
+            .gmail_delta_state();
+        assert_eq!(state.refs_below, Some(0));
+    }
+
+    /// Mail a sync fetches hands on its `X-GM-MSGID` with its provider id.
+    #[tokio::test]
+    async fn gmail_sync_hands_on_the_x_gm_msgid_of_fetched_mail() {
+        let mut message = make_fetched_message(1, "Hello", "alice@example.com");
+        message.gmail_msg_id = Some(4_242);
+        let factory = MockImapSessionFactory::new(
+            mailbox_info(1, 2, 1),
+            vec![],
+            vec![folder_info("All Mail", Some("\\All"))],
+        )
+        .with_capabilities(ImapCapabilities {
+            x_gm_ext_1: true,
+            ..Default::default()
+        })
+        .with_mailbox_fetches("All Mail", vec![vec![message]]);
+
+        let batch = gmail_delta(factory, &SyncCursor::empty()).await;
+
+        assert_eq!(batch.upserted.len(), 1);
+        assert_eq!(batch.provider_refs, vec![ref_of("All Mail:1", "4242")]);
     }
 
     fn all_mail_saved_at(highest_modseq: Option<u64>) -> (ImapMailboxCursor, MailboxInfo) {

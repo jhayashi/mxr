@@ -2798,6 +2798,8 @@ mod tests {
                 has_more: false,
                 threads_changed: Vec::new(),
                 remaining_estimate: None,
+                provider_refs: vec![],
+                bins: None,
             })
         }
 
@@ -2886,6 +2888,8 @@ mod tests {
                 has_more: false,
                 threads_changed: Vec::new(),
                 remaining_estimate: None,
+                provider_refs: vec![],
+                bins: None,
             })
         }
 
@@ -3460,6 +3464,8 @@ mod tests {
                 has_more,
                 threads_changed: Vec::new(),
                 remaining_estimate: None,
+                provider_refs: vec![],
+                bins: None,
             })
         }
 
@@ -3522,6 +3528,8 @@ mod tests {
                 has_more: false,
                 threads_changed: Vec::new(),
                 remaining_estimate: None,
+                provider_refs: vec![],
+                bins: None,
             })
         }
 

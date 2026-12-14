@@ -114,6 +114,7 @@ mod owed_replies;
 mod people;
 mod places;
 mod pool;
+mod provider_refs;
 mod reading;
 mod record_renewal_cycles;
 mod record_subscriptions;
@@ -211,6 +212,7 @@ pub use owed_replies::OwedReplyRow;
 pub use people::{NamedCorrespondent, PersonFacts, PersonLink, PersonMerge};
 pub use places::PlaceMessage;
 pub use pool::Store;
+pub use provider_refs::BinPlacement;
 pub use reading::{
     HighlightEdit, MarginaliaHighlightIn, MarginaliaMirror, ReadingArticleRow,
     ReadingEngagementReport, ReadingHighlightRow, ReadingItemRow, ReadingMarginaliaRow,

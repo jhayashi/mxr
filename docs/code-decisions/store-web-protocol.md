@@ -346,6 +346,11 @@ A backup also queues copied contacts. The first refresh after restore can then p
 **Rejected**: Rewriting rows or carrying over rows for cards that no longer exist.
 **Where**: crates/store/src/pool.rs `reader`
 
+### `messages.provider_ref` is added on open, outside the numbered migrations
+**Chosen**: each open adds the nullable column and its partial index if missing, and stamps nothing in `schema_migrations`. A store from a release without it opens as before, and a later release that numbers its own migrations never finds one of its numbers taken. Backup inspection drops the column and index from the expected schema when a bundle lacks them.
+**Rejected**: a numbered migration (a release that later used the same number for another migration would skip its own on a store that has ours).
+**Where**: crates/store/src/pool.rs `ensure_provider_ref_column`; crates/store/src/backup.rs `inspect`
+
 ### One autocommit statement checks the credential and owner at the same fresh snapshot
 **Chosen**: Remote authority reads credential and owner in one autocommit statement, and browser launches match it. Malformed proofs consume the retry budget, lost-ACK retries bind to both proofs, one outstanding launch per registration, child sessions cannot delegate.
 **Rejected**: Separate reads or the writer connection: a revocation could be missed, or reads would queue behind unrelated background work.

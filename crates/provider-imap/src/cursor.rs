@@ -91,6 +91,14 @@ pub(crate) struct ImapCursorV1 {
     /// Without it, as from an older release, a delta lists every gap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) gmail_listed: Option<GmailListedCursor>,
+    /// Stored All Mail UIDs below this still need their `X-GM-MSGID`, for
+    /// mail fetched before mxr kept it. `None` until the walk starts; 0
+    /// once it is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) gmail_refs_below: Option<u32>,
+    /// Trash and Spam as `STATUS` showed them when last listed in full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) gmail_bins: Option<Box<GmailBinsSeen>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) folder_delta: BTreeMap<String, FolderDeltaCursor>,
 }
@@ -144,12 +152,30 @@ pub(crate) struct GmailListedCursor {
     pub(crate) count: u32,
 }
 
+/// A folder as `STATUS` showed it. Any change means its listing may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FolderStamp {
+    pub(crate) uid_validity: u32,
+    pub(crate) uid_next: u32,
+    pub(crate) exists: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) highest_modseq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GmailBinsSeen {
+    pub(crate) trash: FolderStamp,
+    pub(crate) spam: FolderStamp,
+}
+
 /// What a Gmail delta carries over from the one before.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GmailDeltaState {
     pub(crate) changes: Option<GmailChangesCursor>,
     pub(crate) retry_uids: Vec<u32>,
     pub(crate) listed: Option<GmailListedCursor>,
+    pub(crate) refs_below: Option<u32>,
+    pub(crate) bins: Option<GmailBinsSeen>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,6 +202,8 @@ impl ImapCursor {
             gmail_retry_uids: Vec::new(),
             gmail_new_mail: None,
             gmail_listed: None,
+            gmail_refs_below: None,
+            gmail_bins: None,
             folder_delta: BTreeMap::new(),
         })
     }
@@ -194,6 +222,8 @@ impl ImapCursor {
             gmail_retry_uids,
             gmail_new_mail: None,
             gmail_listed: None,
+            gmail_refs_below: None,
+            gmail_bins: None,
             folder_delta: BTreeMap::new(),
         })
     }
@@ -208,6 +238,20 @@ impl ImapCursor {
     pub(crate) fn with_gmail_listed(mut self, listed: Option<GmailListedCursor>) -> Self {
         if let Self::V1(v) = &mut self {
             v.gmail_listed = listed;
+        }
+        self
+    }
+
+    /// Where the walk for older rows' `X-GM-MSGID` is, and how Trash and
+    /// Spam looked when last listed.
+    pub(crate) fn with_gmail_refs_and_bins(
+        mut self,
+        refs_below: Option<u32>,
+        bins: Option<GmailBinsSeen>,
+    ) -> Self {
+        if let Self::V1(v) = &mut self {
+            v.gmail_refs_below = refs_below;
+            v.gmail_bins = bins.map(Box::new);
         }
         self
     }
@@ -287,6 +331,8 @@ impl ImapCursor {
             gmail_retry_uids: Vec::new(),
             gmail_new_mail: None,
             gmail_listed: None,
+            gmail_refs_below: None,
+            gmail_bins: None,
             folder_delta: BTreeMap::new(),
         })
     }
@@ -326,6 +372,8 @@ impl ImapCursor {
                 changes: v.gmail_changes,
                 retry_uids: v.gmail_retry_uids.clone(),
                 listed: v.gmail_listed,
+                refs_below: v.gmail_refs_below,
+                bins: v.gmail_bins.as_deref().copied(),
             },
             Self::V2(_) => GmailDeltaState::default(),
         }

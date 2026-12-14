@@ -363,6 +363,18 @@ pub async fn inspect(bundle: &Path) -> BackupResult<BackupManifest> {
     .await?;
     validate(&mut db).await?;
     let expected = Store::in_memory().await?;
+    let has_provider_ref: bool = sqlx::query_scalar(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'provider_ref'",
+    )
+    .fetch_one(&mut db)
+    .await?;
+    if !has_provider_ref {
+        sqlx::raw_sql(
+            "DROP INDEX idx_messages_account_provider_ref; ALTER TABLE messages DROP COLUMN provider_ref;",
+        )
+        .execute(expected.writer())
+        .await?;
+    }
     if manifest.schema_version < 111 {
         sqlx::raw_sql("DROP TABLE message_arrivals; DROP TABLE alert_todo_claims;")
             .execute(expected.writer())

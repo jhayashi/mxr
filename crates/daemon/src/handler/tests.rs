@@ -283,6 +283,8 @@ impl mxr_core::MailSyncProvider for FolderCopyProvider {
                     has_more: self.reanchor_mode == FolderCopyReanchorMode::DeferredArchiveNextPage,
                     threads_changed: vec![],
                     remaining_estimate: None,
+                    provider_refs: vec![],
+                    bins: None,
                 });
             }
         }
@@ -303,6 +305,8 @@ impl mxr_core::MailSyncProvider for FolderCopyProvider {
             has_more: false,
             threads_changed: vec![],
             remaining_estimate: None,
+            provider_refs: vec![],
+            bins: None,
         })
     }
 
