@@ -42,7 +42,11 @@ Each of these produced a data-loss finding against the branch code.
 - **Gmail over IMAP and Trash/Spam.** Gmail IMAP syncs only All Mail. A
   message moved to Trash or Spam leaves All Mail but Gmail can still
   restore it. Absence from All Mail is not deletion, so no listing-based
-  delete may run there unless Trash and Spam are synced too.
+  delete may run there unless Trash and Spam are synced too. The Gmail
+  delta's removal search does this within one validity: it lists Trash and
+  Spam and deletes only mail whose `X-GM-MSGID` is in neither (see
+  [the providers decisions](../code-decisions/providers.md)). A reset still
+  deletes nothing.
 - **Rename and recreate.** Cursors are keyed by folder name. A folder
   renamed away and a new folder created under the old name look like a
   validity reset of one folder, and a listing of the new folder deleted
