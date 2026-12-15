@@ -150,6 +150,10 @@ pub(crate) struct GmailListedCursor {
     pub(crate) below: u32,
     /// How many UIDs from `lowest` up to `below` the search listed.
     pub(crate) count: u32,
+    /// All Mail's UIDVALIDITY when the search ran. A listing from another
+    /// one never counts; one from an older release, without it, does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) uid_validity: Option<u32>,
 }
 
 /// A folder as `STATUS` showed it. Any change means its listing may have.

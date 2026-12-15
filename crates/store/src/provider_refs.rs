@@ -138,8 +138,12 @@ impl super::Store {
     /// places no longer listed are reported gone too, so a message moved
     /// out of a bin keeps the place it has elsewhere, or is deleted with its
     /// last one. A row without a ref is left alone: nothing says where it
-    /// went. So is a row whose ref is in `returned`: it is back in All Mail,
-    /// and the next batch fetches it.
+    /// went, and only places of rows with a ref are reported gone. So is a
+    /// row whose ref is in `returned`: it is back in All Mail, and the next
+    /// batch fetches it. A bin place another row holds (a row from the
+    /// folder sync, or a place from before the bin's UIDVALIDITY changed)
+    /// is not handed over, and the row with the listed ref stays as it is:
+    /// moving it there would give two rows one provider id.
     pub async fn place_in_bins(
         &self,
         account_id: &AccountId,
@@ -156,6 +160,7 @@ impl super::Store {
             .map(|entry| entry.provider_id.as_str())
             .collect();
         let mut placement = BinPlacement::default();
+        let mut held: HashSet<&str> = HashSet::new();
         let _cleanup = self.lock_message_cleanup().await;
         let mut tx = self.writer().begin_with("BEGIN IMMEDIATE").await?;
 
@@ -178,6 +183,21 @@ impl super::Store {
                 let Some((id, flags)) = row else {
                     continue;
                 };
+                let held_by_another: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM messages
+                                   WHERE account_id = ?1 AND provider_id = ?2 AND id != ?3)
+                         OR EXISTS(SELECT 1 FROM message_provider_locations
+                                   WHERE account_id = ?1 AND provider_id = ?2 AND message_id != ?3)",
+                )
+                .bind(&account)
+                .bind(&entry.provider_id)
+                .bind(&id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if held_by_another {
+                    held.insert(entry.provider_ref.as_str());
+                    continue;
+                }
                 let message_id: MessageId = decode_id(&id)?;
                 let mut labels: Vec<LabelId> = Vec::new();
                 for provider_label in &entry.label_provider_ids {
@@ -239,7 +259,8 @@ impl super::Store {
             .fetch_optional(&mut *tx)
             .await?;
             if let Some(Some(provider_ref)) = provider_ref {
-                if !returned.contains(provider_ref.as_str()) {
+                let provider_ref = provider_ref.as_str();
+                if !returned.contains(provider_ref) && !held.contains(provider_ref) {
                     placement.gone.push(provider_id.clone());
                 }
             }
@@ -257,11 +278,18 @@ impl super::Store {
         }
 
         tx.commit().await?;
+        if !held.is_empty() {
+            tracing::warn!(
+                account_id = %account_id,
+                held = held.len(),
+                "Gmail Trash or Spam places held by other rows; left those messages where they were"
+            );
+        }
         Ok(placement)
     }
 }
 
-/// Stored places in one bin, with the ref of the row each belongs to.
+/// Stored places in one bin of rows with a ref, with that ref.
 async fn bin_places_tx(
     conn: &mut sqlx::SqliteConnection,
     account: &str,
@@ -272,6 +300,7 @@ async fn bin_places_tx(
          FROM message_provider_locations l
          JOIN messages m ON m.id = l.message_id
          WHERE l.account_id = ?1
+           AND m.provider_ref IS NOT NULL
            AND substr(l.provider_id, 1, length(?2) + 1) = ?2 || ':'",
     )
     .bind(account)

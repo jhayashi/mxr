@@ -3084,4 +3084,117 @@ mod tests {
         assert!(outcome.deleted.message_ids.is_empty());
         assert!(store.get_envelope(&id).await.unwrap().is_some());
     }
+
+    /// A row as the folder sync stored it: Trash's own provider id, no ref.
+    fn folder_sync_message(
+        account_id: &AccountId,
+        id: &MessageId,
+        provider_id: &str,
+    ) -> SyncedMessage {
+        scripted_synced(ScriptedMessage {
+            account_id,
+            id: id.clone(),
+            provider_id,
+            thread_id: ThreadId::new(),
+            subject: "Receipt",
+            from_email: "shop@example.com",
+            message_id_header: Some("<receipt@example.com>"),
+            in_reply_to: None,
+            flags: MessageFlags::READ | MessageFlags::TRASH,
+            label_provider_ids: &["TRASH"],
+            date: chrono::Utc::now(),
+        })
+    }
+
+    /// Nothing says where a row without a ref went, so a Trash listing
+    /// without its place leaves it alone.
+    #[tokio::test]
+    async fn gmail_bin_place_of_a_row_without_a_ref_is_left_alone() {
+        let (store, engine, account_id) = gmail_bins_world().await;
+        let trash_3 = "[Gmail]/Trash:3";
+        let old_id = MessageId::from_scoped_provider_id(&account_id, "imap", trash_3);
+        let provider = gmail_bins_provider(
+            &account_id,
+            vec![
+                bins_batch(
+                    "stored",
+                    vec![folder_sync_message(&account_id, &old_id, trash_3)],
+                    vec![],
+                    None,
+                ),
+                bins_batch("listed", vec![], vec![], listing(&[], &[], &[], &[])),
+            ],
+        );
+
+        engine.sync_account_with_outcome(&provider).await.unwrap();
+        let outcome = engine.sync_account_with_outcome(&provider).await.unwrap();
+
+        assert!(outcome.deleted.message_ids.is_empty());
+        let envelope = store.get_envelope(&old_id).await.unwrap().unwrap();
+        assert_eq!(envelope.provider_id, trash_3);
+    }
+
+    /// Trash lists, at a place a folder-sync row still holds, the ref of
+    /// mail that left All Mail. Moving that mail there would give two rows
+    /// one provider id and stop the sync: both rows stay as they were.
+    #[tokio::test]
+    async fn gmail_bin_place_held_by_another_row_is_not_handed_over() {
+        let (store, engine, account_id) = gmail_bins_world().await;
+        let trash_3 = "[Gmail]/Trash:3";
+        let all_mail_7 = format!("{ALL_MAIL}:7");
+        let old_id = MessageId::from_scoped_provider_id(&account_id, "imap", trash_3);
+        let gmail_id = MessageId::from_scoped_provider_id(&account_id, "imap:gm", "700");
+        let provider = gmail_bins_provider(
+            &account_id,
+            vec![
+                bins_batch(
+                    "stored",
+                    vec![
+                        folder_sync_message(&account_id, &old_id, trash_3),
+                        gmail_message(&account_id, &gmail_id, &ThreadId::new(), &all_mail_7),
+                    ],
+                    vec![(all_mail_7.as_str(), "700")],
+                    None,
+                ),
+                bins_batch(
+                    "trashed",
+                    vec![],
+                    vec![],
+                    listing(
+                        &[all_mail_7.as_str()],
+                        &[(trash_3, "700", "TRASH")],
+                        &[],
+                        &[],
+                    ),
+                ),
+            ],
+        );
+
+        engine.sync_account_with_outcome(&provider).await.unwrap();
+        let outcome = engine.sync_account_with_outcome(&provider).await.unwrap();
+
+        assert!(outcome.deleted.message_ids.is_empty());
+        assert_eq!(
+            store
+                .get_envelope(&old_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .provider_id,
+            trash_3
+        );
+        assert_eq!(
+            store
+                .get_envelope(&gmail_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .provider_id,
+            all_mail_7
+        );
+        assert_eq!(
+            store.count_messages_by_account(&account_id).await.unwrap(),
+            2
+        );
+    }
 }
