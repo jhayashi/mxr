@@ -54,6 +54,8 @@ const GMAIL_REMOVALS_PER_DELTA: usize = 100_000;
 const GMAIL_REFS_PER_DELTA: usize = 10_000;
 /// UIDs per `UID FETCH (UID X-GM-MSGID)`: ids only, so far more than bodies.
 const GMAIL_REFS_FETCH_CHUNK: usize = 100;
+/// The message counts Gmail can cap an IMAP folder at (`maxFolderSize`).
+const GMAIL_FOLDER_LIMITS: [u32; 4] = [1_000, 2_000, 5_000, 10_000];
 
 struct DeltaFolderSyncResult {
     folder_index: usize,
@@ -345,6 +347,21 @@ impl ImapProvider {
             trash: stamp(trash)?,
             spam: stamp(spam)?,
         })
+    }
+
+    /// Whether a Gmail folder holding `exists` messages may be cut to a
+    /// folder-size limit. Gmail does not say which messages a capped folder
+    /// shows, so what is missing from it proves nothing.
+    fn gmail_folder_may_be_capped(mailbox: &str, exists: u32) -> bool {
+        let capped = GMAIL_FOLDER_LIMITS.contains(&exists);
+        if capped {
+            warn!(
+                mailbox = %mailbox,
+                exists,
+                "Gmail folder holds exactly a folder-size limit and may be capped; taking nothing for gone and moving nothing"
+            );
+        }
+        capped
     }
 
     fn gmail_fetch_query() -> &'static str {
@@ -787,6 +804,9 @@ impl ImapProvider {
                 return None;
             }
         };
+        if Self::gmail_folder_may_be_capped(&bin.name, info.exists) {
+            return None;
+        }
         if info.exists == 0 {
             return Some(listing);
         }
@@ -2155,7 +2175,9 @@ impl ImapProvider {
                 .uid_validity
                 .is_none_or(|seen| seen == mailbox_info.uid_validity)
         });
-        let (mut gone, mut listed, more_removals) = if bins.is_some() {
+        let all_mail_capped =
+            bins.is_some() && Self::gmail_folder_may_be_capped(&all_mail.name, mailbox_info.exists);
+        let (mut gone, mut listed, more_removals) = if bins.is_some() && !all_mail_capped {
             Self::gmail_uids_gone_from_all_mail(
                 &all_mail.name,
                 search.as_deref(),
@@ -2213,7 +2235,10 @@ impl ImapProvider {
 
         let mut bins_listed = None;
         let mut bins_seen = bins_seen;
-        if let Some((trash, spam)) = bins.as_ref().filter(|_| previous_listed.is_some()) {
+        if let Some((trash, spam)) = bins
+            .as_ref()
+            .filter(|_| previous_listed.is_some() && !all_mail_capped)
+        {
             let stamps = Self::gmail_bin_stamps(trash, spam);
             if !gone.is_empty() || stamps.is_none() || stamps != bins_seen {
                 let caught_up = walk_left.is_none() && new_mail_left.is_none();
@@ -7228,5 +7253,61 @@ mod tests {
             .collect();
         assert_eq!(walk.len(), 3, "{commands:?}");
         assert!(walk.iter().all(|command| command.len() < 1_100), "{walk:?}");
+    }
+
+    #[test]
+    fn gmail_folder_counts_at_a_size_limit_may_be_capped() {
+        for exists in [1_000, 2_000, 5_000, 10_000] {
+            assert!(
+                ImapProvider::gmail_folder_may_be_capped("All Mail", exists),
+                "{exists}"
+            );
+        }
+        for exists in [0, 999, 1_001, 4_999, 10_001] {
+            assert!(
+                !ImapProvider::gmail_folder_may_be_capped("All Mail", exists),
+                "{exists}"
+            );
+        }
+    }
+
+    /// All Mail holds exactly 1,000 messages, a Gmail folder-size limit. UID
+    /// 500 may only be outside the window: nothing is taken for gone, Trash
+    /// and Spam are not listed, and the last listing is kept.
+    #[tokio::test]
+    async fn gmail_delta_takes_nothing_for_gone_while_all_mail_may_be_capped() {
+        let listed: Vec<u32> = (1..=1_001).filter(|&uid| uid != 500).collect();
+        let factory = gmail_all_mail_after_deletes(1_002, 1_000, listed);
+
+        let batch = gmail_delta(factory, &all_mail_cursor(1_002)).await;
+
+        assert!(batch.deleted_provider_ids.is_empty());
+        assert!(batch.bins.is_none());
+        assert_eq!(gmail_listed(&batch.next_cursor), Some(EARLIER_SEARCH));
+    }
+
+    /// Trash or Spam holds exactly 1,000 messages: its listing may be only
+    /// the window, so mail that left All Mail is neither moved nor taken for
+    /// gone, and the next delta tries again.
+    #[tokio::test]
+    async fn gmail_delta_moves_nothing_while_a_bin_may_be_capped() {
+        for bin in ["Trash", "Spam"] {
+            let full: Vec<FetchedMessage> = (1..=1_000)
+                .map(|uid| bin_message(uid, u64::from(uid) + 5_000, &[]))
+                .collect();
+            let factory = gmail_all_mail_after_deletes(8, 4, vec![1, 3, 5, 7])
+                .with_mailbox_info(bin, mailbox_info(1, 1_001, 1_000))
+                .with_mailbox_fetch_results(bin, vec![], vec![Ok(full)]);
+
+            let batch = gmail_delta(factory, &gmail_cursor_after_a_search(8)).await;
+
+            assert!(batch.deleted_provider_ids.is_empty(), "{bin}");
+            assert!(batch.bins.is_none(), "{bin}");
+            assert_eq!(
+                gmail_listed(&batch.next_cursor),
+                Some(LISTED_1_3_5),
+                "{bin}"
+            );
+        }
     }
 }
