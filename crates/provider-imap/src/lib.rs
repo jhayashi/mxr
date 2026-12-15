@@ -7310,4 +7310,82 @@ mod tests {
             );
         }
     }
+
+    /// All Mail holds exactly 1,000 messages, with Trash and Spam shown. In
+    /// the same delta UID 1 was read, UID 2 archived (its Inbox label
+    /// dropped) and UID 1001 arrived, while UID 500 is missing from the
+    /// search. The read, the archive and the new mail all reach the batch;
+    /// nothing is taken for gone or moved, and the last listing is kept.
+    #[tokio::test]
+    async fn gmail_delta_on_a_capped_all_mail_still_takes_reads_archives_and_new_mail() {
+        let mut read = make_fetched_message(1, "Read", "alice@example.com");
+        read.gmail_labels = vec!["\\Inbox".into()];
+        let mut archived = make_fetched_message(2, "Archived", "bob@example.com");
+        archived.gmail_labels = vec!["Work".into()];
+        let mut new_mail = make_fetched_message(1_001, "New", "carol@example.com");
+        new_mail.flags = vec![];
+        new_mail.gmail_labels = vec!["\\Inbox".into()];
+        let listed: Vec<u32> = (1..=1_001).filter(|&uid| uid != 500).collect();
+        let factory = with_gmail_bins(gmail_condstore_factory(
+            1_002,
+            12,
+            vec![
+                vec![uid_only(1), uid_only(2)],
+                vec![read, archived],
+                vec![new_mail],
+            ],
+        ))
+        .with_uid_search("All Mail", listed)
+        .with_mailbox_info(
+            "All Mail",
+            MailboxInfo {
+                uid_validity: 1,
+                uid_next: 1_002,
+                exists: 1_000,
+                highest_modseq: Some(12),
+            },
+        );
+        let cursor = ImapCursor::new(
+            vec![ImapMailboxCursor {
+                mailbox: "All Mail".into(),
+                uid_validity: 1,
+                uid_next: 1_001,
+                highest_modseq: Some(10),
+            }],
+            None,
+        )
+        .with_gmail_listed(Some(EARLIER_SEARCH))
+        .encode();
+
+        let batch = gmail_delta(factory, &cursor).await;
+
+        let stored: Vec<_> = batch
+            .upserted
+            .iter()
+            .map(|message| {
+                (
+                    message.envelope.provider_id.as_str(),
+                    message
+                        .envelope
+                        .flags
+                        .contains(mxr_core::MessageFlags::READ),
+                    message.envelope.label_provider_ids.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            stored,
+            vec![
+                ("All Mail:1", true, vec!["INBOX".to_string()]),
+                ("All Mail:2", true, vec!["Work".to_string()]),
+                ("All Mail:1001", false, vec!["INBOX".to_string()]),
+            ]
+        );
+        assert!(batch.deleted_provider_ids.is_empty());
+        assert!(batch.bins.is_none());
+        assert_eq!(gmail_listed(&batch.next_cursor), Some(EARLIER_SEARCH));
+        let mailboxes = decoded_imap_mailboxes(&batch.next_cursor);
+        assert_eq!(mailboxes[0].uid_next, 1_002);
+        assert_eq!(mailboxes[0].highest_modseq, Some(12));
+    }
 }
